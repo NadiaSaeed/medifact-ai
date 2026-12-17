@@ -149,6 +149,134 @@ def get_patients():
     """)
 
 
+# =====================================================
+# CSV PATIENT MANAGEMENT
+# =====================================================
+
+PATIENT_CSV_COLUMNS = [
+    "patient_id",
+    "full_name",
+    "date_of_birth",
+    "gender",
+    "blood_group",
+    "phone",
+    "email",
+    "allergies",
+    "medical_conditions"
+]
+
+
+def create_patient_template():
+    return pd.DataFrame(columns=PATIENT_CSV_COLUMNS)
+
+
+def import_patients_csv(uploaded_file):
+    df = pd.read_csv(uploaded_file, dtype=str).fillna("")
+    df.columns = df.columns.str.strip().str.lower()
+
+    required = set(PATIENT_CSV_COLUMNS)
+    missing = required - set(df.columns)
+
+    if missing:
+        raise ValueError(
+            f"Missing CSV columns: {', '.join(sorted(missing))}"
+        )
+
+    added = 0
+    updated = 0
+    errors = []
+
+    with get_connection() as conn:
+
+        for index, row in df.iterrows():
+            try:
+                name = row["full_name"].strip()
+
+                if not name:
+                    raise ValueError("Patient name is required.")
+
+                patient_id = row["patient_id"].strip()
+                phone = row["phone"].strip()
+                email = row["email"].strip()
+
+                values = (
+                    name,
+                    row["date_of_birth"].strip() or None,
+                    row["gender"].strip() or "Not specified",
+                    row["blood_group"].strip() or "Not specified",
+                    phone,
+                    email,
+                    row["allergies"].strip(),
+                    row["medical_conditions"].strip()
+                )
+
+                existing = None
+
+                # Match using patient ID first
+                if patient_id:
+                    existing = conn.execute(
+                        "SELECT patient_id FROM patients WHERE patient_id = ?",
+                        (patient_id,)
+                    ).fetchone()
+
+                # Otherwise match by phone or email
+                if not existing and phone:
+                    matches = conn.execute(
+                        "SELECT patient_id FROM patients WHERE phone = ?",
+                        (phone,)
+                    ).fetchall()
+
+                    if len(matches) > 1:
+                        raise ValueError("Phone number matches multiple patients.")
+
+                    existing = matches[0] if matches else None
+
+                if not existing and email:
+                    matches = conn.execute(
+                        "SELECT patient_id FROM patients WHERE email = ?",
+                        (email,)
+                    ).fetchall()
+
+                    if len(matches) > 1:
+                        raise ValueError("Email matches multiple patients.")
+
+                    existing = matches[0] if matches else None
+
+                if existing:
+                    conn.execute("""
+                        UPDATE patients SET
+                            full_name = ?,
+                            date_of_birth = ?,
+                            gender = ?,
+                            blood_group = ?,
+                            phone = ?,
+                            email = ?,
+                            allergies = ?,
+                            medical_conditions = ?
+                        WHERE patient_id = ?
+                    """, values + (existing[0],))
+
+                    updated += 1
+
+                else:
+                    conn.execute("""
+                        INSERT INTO patients (
+                            full_name, date_of_birth, gender,
+                            blood_group, phone, email,
+                            allergies, medical_conditions, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, values + (
+                        datetime.now().isoformat(timespec="seconds"),
+                    ))
+
+                    added += 1
+
+            except Exception as e:
+                errors.append(f"CSV row {index + 2}: {e}")
+
+    return added, updated, errors
+
 def patient_label(patient_id):
     patients = get_patients()
     match = patients[patients["patient_id"] == patient_id]
@@ -1166,6 +1294,58 @@ elif page == "Safety Review":
 elif page == "Data Management":
 
     st.title("Data Management & Backup")
+
+    # CSV PATIENT IMPORT
+
+    st.divider()
+    st.subheader("📊 Bulk Patient Management")
+
+    st.write(
+        "Download the CSV template, edit patient records "
+        "in Excel and upload it to add or update patients."
+    )
+
+    template = create_patient_template()
+
+    st.download_button(
+        "⬇️ Download Patient CSV Template",
+        data=template.to_csv(index=False).encode("utf-8-sig"),
+        file_name="medifact_patient_template.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    uploaded_csv = st.file_uploader(
+        "Upload Completed Patient CSV",
+        type=["csv"],
+        key="patient_csv_upload"
+    )
+
+    if uploaded_csv:
+
+        if st.button("Import / Update All Patients"):
+
+            try:
+                added, updated, errors = import_patients_csv(
+                    uploaded_csv
+                )
+
+                st.success(
+                    f"Import completed: {added} new patients added, "
+                    f"{updated} existing patients updated."
+                )
+
+                if errors:
+                    st.warning(
+                        f"{len(errors)} rows could not be imported."
+                    )
+                    for error in errors:
+                        st.error(error)
+
+                st.rerun()
+
+            except Exception as e:
+                st.error(f"CSV import failed: {e}")
 
     st.warning(
         "This prototype stores data in a local SQLite database. "
