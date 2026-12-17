@@ -277,6 +277,65 @@ def import_patients_csv(uploaded_file):
 
     return added, updated, errors
 
+
+def add_patients_from_table(patient_rows):
+    """Insert multiple patient rows entered through the editable table."""
+    added = 0
+    errors = []
+
+    with get_connection() as conn:
+        for index, row in patient_rows.iterrows():
+            name = str(row.get("full_name", "") or "").strip()
+
+            # Ignore completely empty rows in the editor.
+            if not name:
+                continue
+
+            try:
+                dob = str(row.get("date_of_birth", "") or "").strip()
+                if dob:
+                    date.fromisoformat(dob)
+
+                now = datetime.now().isoformat(timespec="seconds")
+                cursor = conn.execute("""
+                    INSERT INTO patients (
+                        full_name, date_of_birth, gender, blood_group,
+                        phone, email, allergies, medical_conditions, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    name,
+                    dob or None,
+                    str(row.get("gender", "") or "Not specified").strip(),
+                    str(row.get("blood_group", "") or "Not specified").strip(),
+                    str(row.get("phone", "") or "").strip(),
+                    str(row.get("email", "") or "").strip(),
+                    str(row.get("allergies", "") or "").strip(),
+                    str(row.get("medical_conditions", "") or "").strip(),
+                    now
+                ))
+
+                patient_id = cursor.lastrowid
+                conn.execute("""
+                    INSERT INTO history (
+                        patient_id, event_date, category, description, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    patient_id,
+                    date.today().isoformat(),
+                    "Registration",
+                    "Patient profile created through bulk entry.",
+                    now
+                ))
+                added += 1
+
+            except Exception as exc:
+                errors.append(f"Table row {index + 1}: {exc}")
+
+    return added, errors
+
+
 def patient_label(patient_id):
     patients = get_patients()
     match = patients[patients["patient_id"] == patient_id]
@@ -618,8 +677,88 @@ if page == "Dashboard":
 
 elif page == "Register Patient":
 
-    st.title("Register New Patient")
-    st.caption("Create a patient profile.")
+    st.title("Register Patients")
+    st.caption("Add several patients together, or use the individual form below.")
+
+    st.subheader("Bulk Add Patients")
+    st.write(
+        "Enter multiple patient records in the table. Use the **+** row "
+        "control to add more rows, then save all completed rows together."
+    )
+
+    bulk_columns = [
+        "full_name", "date_of_birth", "gender", "blood_group",
+        "phone", "email", "allergies", "medical_conditions"
+    ]
+    if "bulk_editor_version" not in st.session_state:
+        st.session_state.bulk_editor_version = 0
+
+    if "bulk_patient_rows" not in st.session_state:
+        st.session_state.bulk_patient_rows = pd.DataFrame(
+            [
+                {
+                    "full_name": "",
+                    "date_of_birth": "",
+                    "gender": "Not specified",
+                    "blood_group": "Not specified",
+                    "phone": "",
+                    "email": "",
+                    "allergies": "",
+                    "medical_conditions": ""
+                }
+                for _ in range(5)
+            ],
+            columns=bulk_columns
+        )
+
+    edited_patients = st.data_editor(
+        st.session_state.bulk_patient_rows,
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        key=f"bulk_patient_editor_{st.session_state.bulk_editor_version}",
+        column_config={
+            "full_name": st.column_config.TextColumn("Full Name *"),
+            "date_of_birth": st.column_config.TextColumn(
+                "Date of Birth (YYYY-MM-DD)"
+            ),
+            "gender": st.column_config.SelectboxColumn(
+                "Gender",
+                options=["Not specified", "Male", "Female", "Other"]
+            ),
+            "blood_group": st.column_config.SelectboxColumn(
+                "Blood Group",
+                options=[
+                    "Not specified", "A+", "A-", "B+", "B-",
+                    "AB+", "AB-", "O+", "O-"
+                ]
+            ),
+            "phone": st.column_config.TextColumn("Phone"),
+            "email": st.column_config.TextColumn("Email"),
+            "allergies": st.column_config.TextColumn("Allergies"),
+            "medical_conditions": st.column_config.TextColumn(
+                "Medical Conditions"
+            )
+        }
+    )
+
+    if st.button("Save All Patients", type="primary", use_container_width=True):
+        added, bulk_errors = add_patients_from_table(edited_patients)
+        if added:
+            st.success(f"{added} patient(s) added successfully.")
+        if bulk_errors:
+            st.warning("Some rows could not be saved:")
+            for error in bulk_errors:
+                st.error(error)
+        if added:
+            st.session_state.pop("bulk_patient_rows", None)
+            st.session_state.bulk_editor_version += 1
+            st.rerun()
+        elif not bulk_errors:
+            st.info("Enter at least one patient's full name.")
+
+    st.divider()
+    st.subheader("Add One Patient Manually")
 
     with st.form("register_patient"):
 
@@ -1301,8 +1440,8 @@ elif page == "Data Management":
     st.subheader("📊 Bulk Patient Management")
 
     st.write(
-        "Download the CSV template, edit patient records "
-        "in Excel and upload it to add or update patients."
+        "For large lists, download the template, fill it in Excel, "
+        "and upload it here. Existing records can be matched by patient ID, phone or email."
     )
 
     template = create_patient_template()
